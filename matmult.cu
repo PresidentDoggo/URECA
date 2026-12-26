@@ -1,6 +1,6 @@
 #include <iostream>
 #define N 100
-#define TILE 16
+#define TILE 32
 #define CUDA_CHECK(call) do { \
 		cudaError_t err = call; \
 		if (err != cudaSuccess){ \
