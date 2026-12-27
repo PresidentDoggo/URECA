@@ -344,19 +344,20 @@ int PmSamplingCollection(std::vector<uint8_t>& counterAvailibilityImage, ParsedA
     CuptiPmSampling cuptiPmSamplingTarget;
     cuptiPmSamplingTarget.SetUp(args.deviceIndex);
 
-    // 1. Enable PM sampling and configure interval (in GPU SYSCLK cycles)
-    CUPTI_API_CALL(cuptiPmSamplingTarget.EnablePmSampling(args.deviceIndex));
-    CUPTI_API_CALL(cuptiPmSamplingTarget.SetConfig(configImage, args.hardwareBufferSize, args.samplingInterval));
-
-    // 2. Create counter data image
-    std::vector<uint8_t> counterDataImage;
-    CUPTI_API_CALL(cuptiPmSamplingTarget.CreateCounterDataImage(args.maxSamples, args.metrics, counterDataImage));
-
-    // 3. Set up GEMM workload & run 1 warmup launch before sampling
+    // 1. Set up GEMM workload & run 1 warmup launch before sampling
     GemmWorkLoad gemmWorkLoad;
     gemmWorkLoad.SetUp();
     RUNTIME_API_CALL(gemmWorkLoad.LaunchKernel(false));
     RUNTIME_API_CALL(cudaDeviceSynchronize());
+
+    // 2. Enable PM sampling and configure interval (in GPU SYSCLK cycles)
+    CUPTI_API_CALL(cuptiPmSamplingTarget.EnablePmSampling(args.deviceIndex));
+    CUPTI_API_CALL(cuptiPmSamplingTarget.SetConfig(configImage, args.hardwareBufferSize, args.samplingInterval));
+
+    // 3. Create counter data image
+    std::vector<uint8_t> counterDataImage;
+    CUPTI_API_CALL(cuptiPmSamplingTarget.CreateCounterDataImage(args.maxSamples, args.metrics, counterDataImage));
+
 
     // 4. Launch the decode thread
     std::vector<std::vector<double>> collectedSamples;
