@@ -1,0 +1,17 @@
+#!/bin/bash
+#PBS -N matrixMult
+#PBS -P personal
+#PBS -l select=1:ncpus=1:ngpus=1:mem=800mb
+#PBS -l walltime=00:10:00
+#PBS -j oe
+#PBS -o o.txt
+
+module unload cuda
+module load cuda/12.8.1
+
+
+cd $PBS_O_WORKDIR
+
+cat /proc/driver/nvidia/params | grep RmProfilingAdminOnly
+nsys profile --gpu-metrics-device=all ./matmult
+

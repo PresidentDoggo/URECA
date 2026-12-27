@@ -1,0 +1,20 @@
+#!/bin/bash
+#PBS -N matrixMult
+#PBS -P personal
+#PBS -l select=1:ncpus=1:ngpus=1:mem=800mb
+#PBS -l walltime=00:10:00
+#PBS -j oe
+#PBS -o o.txt
+
+module unload cuda
+module load cuda/12.8.1
+
+export LD_LIBRARY_PATH=$CUDA_HOME/extras/CUPTI/lib64:$LD_LIBRARY_PATH
+export LIBRARY_PATH=$CUDA_HOME/extras/CUPTI/lib64:$CUDA_HOME/lib64:$LIBRARY_PATH
+
+
+cd $PBS_O_WORKDIR/pm_sampling_test/
+make clean
+make NVCC="$CUDA_HOME/bin/nvcc" INCLUDES="-I$CUDA_HOME/include -I$CUDA_HOME/extras/CUPTI/include -I./common"
+
+./pm_sampling
