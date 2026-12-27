@@ -457,11 +457,12 @@ void WriteTrimmedCsv(
     auto isZeroRow = [&](const std::vector<double>& row) -> bool {
         if (activityCol >= 0)
         {
-            return std::fabs(row[activityCol]) <= EPS;
+            double v = row[activityCol];
+            return std::isnan(v) || std::fabs(v) <= EPS;
         }
         for (double v : row)
         {
-            if (std::fabs(v) > EPS) return false;
+            if (!std::isnan(v) && std::fabs(v) > EPS) return false;
         }
         return true;
     };
@@ -500,7 +501,8 @@ void WriteTrimmedCsv(
         for (size_t c = 0; c < samples[r].size(); ++c)
         {
             if (c > 0) out << ",";
-            out << samples[r][c];
+            double val = std::isnan(samples[r][c]) ? 0.0 : samples[r][c];
+            out << val;
         }
         out << "\n";
     }
