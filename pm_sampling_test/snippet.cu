@@ -27,8 +27,8 @@
 
 #include "pm_sampling.h"
 
-#ifndef N
-#define N 100
+#ifndef MAT_N
+#define MAT_N 100
 #endif
 
 #ifndef TILE
@@ -38,7 +38,7 @@
 // ============================================================================
 // GEMM Kernel (from matmult.cu)
 // ============================================================================
-__global__ void multMatrices(const float (*A)[N], const float (*B)[N], float (*C)[N])
+__global__ void multMatrices(const float (*A)[MAT_N], const float (*B)[MAT_N], float (*C)[MAT_N])
 {
     __shared__ float rowA[TILE][TILE];
     __shared__ float colB[TILE][TILE];
@@ -48,13 +48,13 @@ __global__ void multMatrices(const float (*A)[N], const float (*B)[N], float (*C
 
     float sum = 0.0f;
 
-    for (int n = 0; n < (N + TILE - 1) / TILE; n++)
+    for (int n = 0; n < (MAT_N + TILE - 1) / TILE; n++)
     {
         int tileCol = threadIdx.x + n * blockDim.x;
         int tileRow = threadIdx.y + n * blockDim.y;
 
-        rowA[threadIdx.y][threadIdx.x] = (row < N && tileCol < N) ? A[row][tileCol] : 0.0f;
-        colB[threadIdx.y][threadIdx.x] = (tileRow < N && col < N) ? B[tileRow][col] : 0.0f;
+        rowA[threadIdx.y][threadIdx.x] = (row < MAT_N && tileCol < MAT_N) ? A[row][tileCol] : 0.0f;
+        colB[threadIdx.y][threadIdx.x] = (tileRow < MAT_N && col < MAT_N) ? B[tileRow][col] : 0.0f;
 
         __syncthreads();
 
@@ -67,7 +67,7 @@ __global__ void multMatrices(const float (*A)[N], const float (*B)[N], float (*C
         __syncthreads();
     }
 
-    if (row < N && col < N)
+    if (row < MAT_N && col < MAT_N)
     {
         C[row][col] = sum;
     }
@@ -80,15 +80,15 @@ std::atomic<bool> stopDecodeThread(false);
 // ============================================================================
 class GemmWorkLoad
 {
-    float (*h_A)[N] = nullptr;
-    float (*h_B)[N] = nullptr;
-    float (*h_C)[N] = nullptr;
+    float (*h_A)[MAT_N] = nullptr;
+    float (*h_B)[MAT_N] = nullptr;
+    float (*h_C)[MAT_N] = nullptr;
 
-    float (*d_A)[N] = nullptr;
-    float (*d_B)[N] = nullptr;
-    float (*d_C)[N] = nullptr;
+    float (*d_A)[MAT_N] = nullptr;
+    float (*d_B)[MAT_N] = nullptr;
+    float (*d_C)[MAT_N] = nullptr;
 
-    size_t m_size = static_cast<size_t>(N) * N * sizeof(float);
+    size_t m_size = static_cast<size_t>(MAT_N) * MAT_N * sizeof(float);
     dim3 m_threadsPerBlock;
     dim3 m_numBlocks;
 
@@ -97,21 +97,21 @@ class GemmWorkLoad
 public:
     GemmWorkLoad() :
         m_threadsPerBlock(TILE, TILE),
-        m_numBlocks((N + TILE - 1) / TILE, (N + TILE - 1) / TILE)
+        m_numBlocks((MAT_N + TILE - 1) / TILE, (MAT_N + TILE - 1) / TILE)
     {}
 
     ~GemmWorkLoad() {}
 
     void SetUp()
     {
-        h_A = new float[N][N];
-        h_B = new float[N][N];
-        h_C = new float[N][N]();
+        h_A = new float[MAT_N][MAT_N];
+        h_B = new float[MAT_N][MAT_N];
+        h_C = new float[MAT_N][MAT_N]();
 
         srand(42); // Fixed seed for reproducibility across Pass 1 and Pass 2
-        for (int i = 0; i < N; i++)
+        for (int i = 0; i < MAT_N; i++)
         {
-            for (int j = 0; j < N; j++)
+            for (int j = 0; j < MAT_N; j++)
             {
                 h_A[i][j] = 100.0f * ((float)rand() / (float)RAND_MAX);
                 h_B[i][j] = 100.0f * ((float)rand() / (float)RAND_MAX);
@@ -143,20 +143,20 @@ public:
         RUNTIME_API_CALL(cudaEventSynchronize(m_stop));
         float ms = 0.0f;
         RUNTIME_API_CALL(cudaEventElapsedTime(&ms, m_start, m_stop));
-        double gflops = ((2.0 * N * N * N) / ms) / 1e6;
-        printf("\n[GEMM N=%d, TILE=%d] Elapsed time = %.6f ms, GFLOPS/s = %.2f\n",
-               N, TILE, ms, gflops);
+        double gflops = ((2.0 * MAT_N * MAT_N * MAT_N) / ms) / 1e6;
+        printf("\n[GEMM MAT_N=%d, TILE=%d] Elapsed time = %.6f ms, GFLOPS/s = %.2f\n",
+               MAT_N, TILE, ms, gflops);
     }
 
     int Verify()
     {
         float allowed = 0.01f;
-        for (int i = 0; i < N; i++)
+        for (int i = 0; i < MAT_N; i++)
         {
-            for (int j = 0; j < N; j++)
+            for (int j = 0; j < MAT_N; j++)
             {
                 float result = 0.0f;
-                for (int k = 0; k < N; k++)
+                for (int k = 0; k < MAT_N; k++)
                 {
                     result += h_A[i][k] * h_B[k][j];
                 }
@@ -177,7 +177,7 @@ public:
     {
         RUNTIME_API_CALL(cudaMemcpy(h_C, d_C, m_size, cudaMemcpyDeviceToHost));
 
-        if (N <= 100)
+        if (MAT_N <= 100)
         {
             if (Verify() == 0)
             {
