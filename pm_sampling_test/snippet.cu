@@ -1,15 +1,19 @@
 /*
  * CUPTI PM Sampling wrapper for matmult.cu (Pass-2 Hardware Profiler)
+ * Exports trimmed active samples to CSV with one column per -m metric.
  */
 
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <stdio.h>
 #include <string.h>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -198,7 +202,7 @@ public:
 };
 
 // ============================================================================
-// CUPTI PM Sampling Setup & Collection
+// CUPTI PM Sampling Setup & CSV Export
 // ============================================================================
 struct ParsedArgs
 {
@@ -206,10 +210,10 @@ struct ParsedArgs
     int queryBaseMetrics = 0;
     int queryMetricProperties = 0;
     std::string chipName;
-    uint64_t samplingInterval = 2000;              // 2us (override with -i)
+    std::string outputCsv = "pm_sampling_output.csv";
+    uint64_t samplingInterval = 2000;              // GPU SYSCLK cycles (override with -i)
     size_t hardwareBufferSize = 512 * 1024 * 1024; // 512MB
     uint64_t maxSamples = 10000;
-    // Default known-good metrics; override with -m after checking ./pm_sampling -q
     std::vector<const char *> metrics =
     {
         "gr__cycles_active.avg",
@@ -224,17 +228,24 @@ ParsedArgs parseArgs(int argc, char *argv[]);
 void PmSamplingDeviceSupportStatus(CUdevice device);
 int PmSamplingCollection(std::vector<uint8_t>& counterAvailibilityImage, ParsedArgs& args);
 int PmSamplingQueryMetrics(std::string chipName, std::vector<uint8_t>& counterAvailibilityImage, ParsedArgs& args);
+void WriteTrimmedCsv(
+    const std::string& filename,
+    const std::vector<const char *>& metricsList,
+    const std::vector<std::vector<double>>& samples
+);
 CUptiResult DrainSamplesOnce(
     std::vector<uint8_t>& counterDataImage,
     std::vector<const char *>& metricsList,
     CuptiPmSampling& cuptiPmSamplingTarget,
-    CuptiProfilerHost& pmSamplingHost
+    CUpti_Profiler_Host_Object* pHostObject,
+    std::vector<std::vector<double>>& collectedSamples
 );
 void DecodeCounterData(
     std::vector<uint8_t>& counterDataImage,
     std::vector<const char *> metricsList,
     CuptiPmSampling& cuptiPmSamplingTarget,
-    CuptiProfilerHost& pmSamplingHost,
+    CUpti_Profiler_Host_Object* pHostObject,
+    std::vector<std::vector<double>>& collectedSamples,
     CUptiResult& result
 );
 
@@ -315,16 +326,25 @@ int PmSamplingCollection(std::vector<uint8_t>& counterAvailibilityImage, ParsedA
     std::string chipName;
     CuptiPmSampling::GetChipName(args.deviceIndex, chipName);
 
+    // Use pmSamplingHost to build the config image
     CuptiProfilerHost pmSamplingHost;
     pmSamplingHost.SetUp(chipName, counterAvailibilityImage);
 
     std::vector<uint8_t> configImage;
     CUPTI_API_CALL(pmSamplingHost.CreateConfigImage(args.metrics, configImage));
 
+    // Create a direct CUPTI Profiler Host object for evaluating raw sample values into our CSV buffer
+    CUpti_Profiler_Host_Initialize_Params hostInitParams {CUpti_Profiler_Host_Initialize_Params_STRUCT_SIZE};
+    hostInitParams.profilerType = CUPTI_PROFILER_TYPE_PM_SAMPLING;
+    hostInitParams.pChipName = chipName.c_str();
+    hostInitParams.pCounterAvailabilityImage = counterAvailibilityImage.data();
+    CUPTI_API_CALL(cuptiProfilerHostInitialize(&hostInitParams));
+    CUpti_Profiler_Host_Object* pHostObject = hostInitParams.pHostObject;
+
     CuptiPmSampling cuptiPmSamplingTarget;
     cuptiPmSamplingTarget.SetUp(args.deviceIndex);
 
-    // 1. Enable PM sampling and configure interval
+    // 1. Enable PM sampling and configure interval (in GPU SYSCLK cycles)
     CUPTI_API_CALL(cuptiPmSamplingTarget.EnablePmSampling(args.deviceIndex));
     CUPTI_API_CALL(cuptiPmSamplingTarget.SetConfig(configImage, args.hardwareBufferSize, args.samplingInterval));
 
@@ -339,6 +359,9 @@ int PmSamplingCollection(std::vector<uint8_t>& counterAvailibilityImage, ParsedA
     RUNTIME_API_CALL(cudaDeviceSynchronize());
 
     // 4. Launch the decode thread
+    std::vector<std::vector<double>> collectedSamples;
+    collectedSamples.reserve(args.maxSamples);
+
     stopDecodeThread = false;
     CUptiResult threadFuncResult = CUPTI_SUCCESS;
     std::thread decodeThread(
@@ -346,7 +369,8 @@ int PmSamplingCollection(std::vector<uint8_t>& counterAvailibilityImage, ParsedA
         std::ref(counterDataImage),
         std::ref(args.metrics),
         std::ref(cuptiPmSamplingTarget),
-        std::ref(pmSamplingHost),
+        pHostObject,
+        std::ref(collectedSamples),
         std::ref(threadFuncResult)
     );
 
@@ -388,26 +412,113 @@ int PmSamplingCollection(std::vector<uint8_t>& counterAvailibilityImage, ParsedA
     // 6. Stop PM sampling, join decode thread, and drain any remaining samples
     CUPTI_API_CALL(cuptiPmSamplingTarget.StopPmSampling());
     joinDecodeThread();
-    CUPTI_API_CALL(DrainSamplesOnce(counterDataImage, args.metrics, cuptiPmSamplingTarget, pmSamplingHost));
+    CUPTI_API_CALL(DrainSamplesOnce(counterDataImage, args.metrics, cuptiPmSamplingTarget, pHostObject, collectedSamples));
 
-    // 7. Print collected samples and GEMM timing
-    pmSamplingHost.PrintSampleRanges();
+    // 7. Trim leading/trailing zero samples and write CSV
+    WriteTrimmedCsv(args.outputCsv, args.metrics, collectedSamples);
     gemmWorkLoad.PrintTiming();
 
     // 8. Disable PM sampling and clean up
     CUPTI_API_CALL(cuptiPmSamplingTarget.DisablePmSampling());
     cuptiPmSamplingTarget.TearDown();
+
+    CUpti_Profiler_Host_Deinitialize_Params hostDeinitParams {CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE};
+    hostDeinitParams.pHostObject = pHostObject;
+    CUPTI_API_CALL(cuptiProfilerHostDeinitialize(&hostDeinitParams));
+
     pmSamplingHost.TearDown();
     gemmWorkLoad.TearDown();
 
     return 0;
 }
 
+void WriteTrimmedCsv(
+    const std::string& filename,
+    const std::vector<const char *>& metricsList,
+    const std::vector<std::vector<double>>& samples)
+{
+    constexpr double EPS = 1e-12;
+
+    // Prefer an instruction or active-cycle column as the active-kernel indicator if present;
+    // otherwise treat a sample as non-zero if ANY requested metric is non-zero.
+    int activityCol = -1;
+    for (size_t i = 0; i < metricsList.size(); ++i)
+    {
+        std::string name(metricsList[i]);
+        if (name.find("inst_executed") != std::string::npos ||
+            name.find("cycles_active") != std::string::npos)
+        {
+            activityCol = static_cast<int>(i);
+            break;
+        }
+    }
+
+    auto isZeroRow = [&](const std::vector<double>& row) -> bool {
+        if (activityCol >= 0)
+        {
+            return std::fabs(row[activityCol]) <= EPS;
+        }
+        for (double v : row)
+        {
+            if (std::fabs(v) > EPS) return false;
+        }
+        return true;
+    };
+
+    size_t firstNonZero = 0;
+    while (firstNonZero < samples.size() && isZeroRow(samples[firstNonZero]))
+    {
+        ++firstNonZero;
+    }
+
+    size_t lastNonZero = samples.size();
+    while (lastNonZero > firstNonZero && isZeroRow(samples[lastNonZero - 1]))
+    {
+        --lastNonZero;
+    }
+
+    std::ofstream out(filename);
+    if (!out.is_open())
+    {
+        std::cerr << "Error: Could not open CSV output file: " << filename << std::endl;
+        return;
+    }
+
+    // Header: one column per CLI metric
+    for (size_t c = 0; c < metricsList.size(); ++c)
+    {
+        if (c > 0) out << ",";
+        out << metricsList[c];
+    }
+    out << "\n";
+
+    // Data rows: trimmed [firstNonZero, lastNonZero)
+    out << std::fixed << std::setprecision(6);
+    for (size_t r = firstNonZero; r < lastNonZero; ++r)
+    {
+        for (size_t c = 0; c < samples[r].size(); ++c)
+        {
+            if (c > 0) out << ",";
+            out << samples[r][c];
+        }
+        out << "\n";
+    }
+    out.close();
+
+    printf("Collected %zu total samples -> wrote %zu trimmed samples (indices %zu..%zu) to %s\n",
+           samples.size(),
+           (lastNonZero > firstNonZero) ? (lastNonZero - firstNonZero) : 0,
+           firstNonZero,
+           (lastNonZero > firstNonZero) ? (lastNonZero - 1) : 0,
+           filename.c_str());
+}
+
 CUptiResult DrainSamplesOnce(
     std::vector<uint8_t>& counterDataImage,
     std::vector<const char *>& metricsList,
     CuptiPmSampling& cuptiPmSamplingTarget,
-    CuptiProfilerHost& pmSamplingHost)
+    CUpti_Profiler_Host_Object* pHostObject,
+    std::vector<std::vector<double>>& collectedSamples)
 {
     CUptiResult result = cuptiPmSamplingTarget.DecodePmSamplingData(counterDataImage);
     if (result != CUPTI_SUCCESS) return result;
@@ -420,12 +531,21 @@ CUptiResult DrainSamplesOnce(
 
     for (size_t sampleIndex = 0; sampleIndex < counterDataInfo.numCompletedSamples; ++sampleIndex)
     {
-        pmSamplingHost.EvaluateCounterData(
-            cuptiPmSamplingTarget.GetPmSamplerObject(),
-            sampleIndex,
-            metricsList,
-            counterDataImage
-        );
+        std::vector<double> metricValues(metricsList.size(), 0.0);
+
+        CUpti_Profiler_Host_EvaluateToGpuValues_Params evalParams {CUpti_Profiler_Host_EvaluateToGpuValues_Params_STRUCT_SIZE};
+        evalParams.pHostObject = pHostObject;
+        evalParams.pCounterDataImage = counterDataImage.data();
+        evalParams.counterDataImageSize = counterDataImage.size();
+        evalParams.ppMetricNames = metricsList.data();
+        evalParams.numMetrics = metricsList.size();
+        evalParams.rangeIndex = sampleIndex;
+        evalParams.pMetricValues = metricValues.data();
+
+        result = cuptiProfilerHostEvaluateToGpuValues(&evalParams);
+        if (result != CUPTI_SUCCESS) return result;
+
+        collectedSamples.push_back(std::move(metricValues));
     }
 
     return cuptiPmSamplingTarget.ResetCounterDataImage(counterDataImage);
@@ -435,12 +555,13 @@ void DecodeCounterData(
     std::vector<uint8_t>& counterDataImage,
     std::vector<const char *> metricsList,
     CuptiPmSampling& cuptiPmSamplingTarget,
-    CuptiProfilerHost& pmSamplingHost,
+    CUpti_Profiler_Host_Object* pHostObject,
+    std::vector<std::vector<double>>& collectedSamples,
     CUptiResult& result)
 {
     while (!stopDecodeThread)
     {
-        result = DrainSamplesOnce(counterDataImage, metricsList, cuptiPmSamplingTarget, pmSamplingHost);
+        result = DrainSamplesOnce(counterDataImage, metricsList, cuptiPmSamplingTarget, pHostObject, collectedSamples);
         if (result != CUPTI_SUCCESS)
         {
             const char *errstr;
@@ -458,7 +579,7 @@ void PrintHelp()
     printf("    List Base Metrics : ./pm_sampling -d <deviceIndex> -q\n");
     printf("    List Submetrics   : ./pm_sampling -d <deviceIndex> -m <m1,m2,...> -p\n");
     printf("  PM Sampling:\n");
-    printf("    Collection        : ./pm_sampling -d <deviceIndex> -i <interval> -s <maxSamples> -b <hwBufSize> -m <m1,m2,...>\n");
+    printf("    Collection        : ./pm_sampling -d <deviceIndex> -i <sysclk_cycles> -o <out.csv> -m <m1,m2,...>\n");
 }
 
 ParsedArgs parseArgs(int argc, char *argv[])
@@ -471,6 +592,7 @@ ParsedArgs parseArgs(int argc, char *argv[])
         else if (arg == "--samplingInterval" || arg == "-i")   args.samplingInterval = std::stoull(argv[++i]);
         else if (arg == "--maxsamples" || arg == "-s")         args.maxSamples = std::stoull(argv[++i]);
         else if (arg == "--hardwareBufferSize" || arg == "-b") args.hardwareBufferSize = std::stoull(argv[++i]);
+        else if (arg == "--output" || arg == "-o")             args.outputCsv = std::string(argv[++i]);
         else if (arg == "--chip" || arg == "-c")               args.chipName = std::string(argv[++i]);
         else if (arg == "--queryBaseMetrics" || arg == "-q")   args.queryBaseMetrics = 1;
         else if (arg == "--queryMetricsProp" || arg == "-p")   args.queryMetricProperties = 1;
