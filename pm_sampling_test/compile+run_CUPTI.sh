@@ -1,9 +1,9 @@
 #!/bin/bash
-/usr/local/cuda-12.8/bin/nvcc -O3 -DMAT_N=500 -DTILE=32 snippet.cu \
+/usr/local/cuda-12.8/bin/nvcc -O3 -DMAT_N=500 -DTILE=32 test.cu \
   -I/usr/local/cuda-12.8/targets/x86_64-linux/include \
   -I./common \
   -L/usr/local/cuda-12.8/targets/x86_64-linux/lib \
-  -lcupti -lcuda -o snippet
+  -lcupti -lcuda -o test
 
 # -i sets interval (2 microseconds here)
 # -m sets PC metrics to use

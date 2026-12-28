@@ -1,6 +1,7 @@
 /*
  * CUPTI PM Sampling wrapper for matmult.cu (Pass-2 Hardware Profiler)
  * Exports trimmed active samples to CSV with one column per -m metric.
+ * Single-threaded collection to completely eliminate race conditions.
  */
 
 #include <atomic>
@@ -14,7 +15,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <string>
-#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -72,8 +72,6 @@ __global__ void multMatrices(const float (*A)[MAT_N], const float (*B)[MAT_N], f
         C[row][col] = sum;
     }
 }
-
-std::atomic<bool> stopDecodeThread(false);
 
 // ============================================================================
 // GEMM Workload Wrapper
@@ -238,15 +236,8 @@ CUptiResult DrainSamplesOnce(
     std::vector<const char *>& metricsList,
     CuptiPmSampling& cuptiPmSamplingTarget,
     CUpti_Profiler_Host_Object* pHostObject,
-    std::vector<std::vector<double>>& collectedSamples
-);
-void DecodeCounterData(
-    std::vector<uint8_t>& counterDataImage,
-    std::vector<const char *> metricsList,
-    CuptiPmSampling& cuptiPmSamplingTarget,
-    CUpti_Profiler_Host_Object* pHostObject,
     std::vector<std::vector<double>>& collectedSamples,
-    CUptiResult& result
+    size_t& numDecoded
 );
 
 int main(int argc, char *argv[])
@@ -358,48 +349,19 @@ int PmSamplingCollection(std::vector<uint8_t>& counterAvailibilityImage, ParsedA
     std::vector<uint8_t> counterDataImage;
     CUPTI_API_CALL(cuptiPmSamplingTarget.CreateCounterDataImage(args.maxSamples, args.metrics, counterDataImage));
 
-
-    // 4. Launch the decode thread
     std::vector<std::vector<double>> collectedSamples;
     collectedSamples.reserve(args.maxSamples);
 
-    stopDecodeThread = false;
-    CUptiResult threadFuncResult = CUPTI_SUCCESS;
-    std::thread decodeThread(
-        DecodeCounterData,
-        std::ref(counterDataImage),
-        std::ref(args.metrics),
-        std::ref(cuptiPmSamplingTarget),
-        pHostObject,
-        std::ref(collectedSamples),
-        std::ref(threadFuncResult)
-    );
-
-    auto joinDecodeThread = [&]() {
-        stopDecodeThread = true;
-        if (decodeThread.joinable())
-        {
-            decodeThread.join();
-        }
-        if (threadFuncResult != CUPTI_SUCCESS)
-        {
-            const char *errstr;
-            cuptiGetResultString(threadFuncResult, &errstr);
-            std::cerr << "DecodeCounterData Thread failed with error " << errstr << std::endl;
-            return 1;
-        }
-        return 0;
-    };
-
-    // 5. Start PM sampling and launch GEMM once
+    // 4. Start PM sampling
     CUPTI_API_CALL(cuptiPmSamplingTarget.StartPmSampling());
 
+    // 5. Launch GEMM once
     cudaError_t launchErr = gemmWorkLoad.LaunchKernel(true);
     if (launchErr != cudaSuccess)
     {
         std::cerr << "Kernel launch failed: " << cudaGetErrorString(launchErr) << std::endl;
         cuptiPmSamplingTarget.StopPmSampling();
-        return joinDecodeThread();
+        return 1;
     }
 
     cudaError_t syncErr = cudaDeviceSynchronize();
@@ -407,13 +369,15 @@ int PmSamplingCollection(std::vector<uint8_t>& counterAvailibilityImage, ParsedA
     {
         std::cerr << "DeviceSync Failed: " << cudaGetErrorString(syncErr) << std::endl;
         cuptiPmSamplingTarget.StopPmSampling();
-        return joinDecodeThread();
+        return 1;
     }
 
-    // 6. Stop PM sampling, join decode thread, and drain any remaining samples
+    // 6. Stop PM sampling and drain until 0 samples remain (all safely in a single thread)
     CUPTI_API_CALL(cuptiPmSamplingTarget.StopPmSampling());
-    joinDecodeThread();
-    CUPTI_API_CALL(DrainSamplesOnce(counterDataImage, args.metrics, cuptiPmSamplingTarget, pHostObject, collectedSamples));
+    size_t drained = 0;
+    do {
+        CUPTI_API_CALL(DrainSamplesOnce(counterDataImage, args.metrics, cuptiPmSamplingTarget, pHostObject, collectedSamples, drained));
+    } while (drained > 0);
 
     // 7. Trim leading/trailing zero samples and write CSV
     WriteTrimmedCsv(args.outputCsv, args.metrics, collectedSamples);
@@ -521,8 +485,10 @@ CUptiResult DrainSamplesOnce(
     std::vector<const char *>& metricsList,
     CuptiPmSampling& cuptiPmSamplingTarget,
     CUpti_Profiler_Host_Object* pHostObject,
-    std::vector<std::vector<double>>& collectedSamples)
+    std::vector<std::vector<double>>& collectedSamples,
+    size_t& numDecoded)
 {
+    numDecoded = 0;
     CUptiResult result = cuptiPmSamplingTarget.DecodePmSamplingData(counterDataImage);
     if (result != CUPTI_SUCCESS) return result;
 
@@ -531,6 +497,8 @@ CUptiResult DrainSamplesOnce(
     counterDataInfo.counterDataImageSize = counterDataImage.size();
     result = cuptiPmSamplingGetCounterDataInfo(&counterDataInfo);
     if (result != CUPTI_SUCCESS) return result;
+
+    numDecoded = counterDataInfo.numCompletedSamples;
 
     for (size_t sampleIndex = 0; sampleIndex < counterDataInfo.numCompletedSamples; ++sampleIndex)
     {
@@ -552,27 +520,6 @@ CUptiResult DrainSamplesOnce(
     }
 
     return cuptiPmSamplingTarget.ResetCounterDataImage(counterDataImage);
-}
-
-void DecodeCounterData(
-    std::vector<uint8_t>& counterDataImage,
-    std::vector<const char *> metricsList,
-    CuptiPmSampling& cuptiPmSamplingTarget,
-    CUpti_Profiler_Host_Object* pHostObject,
-    std::vector<std::vector<double>>& collectedSamples,
-    CUptiResult& result)
-{
-    while (!stopDecodeThread)
-    {
-        result = DrainSamplesOnce(counterDataImage, metricsList, cuptiPmSamplingTarget, pHostObject, collectedSamples);
-        if (result != CUPTI_SUCCESS)
-        {
-            const char *errstr;
-            cuptiGetResultString(result, &errstr);
-            std::cerr << "DecodeCounterData failed with error " << errstr << std::endl;
-            return;
-        }
-    }
 }
 
 void PrintHelp()
